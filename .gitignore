@@ -1,0 +1,10 @@
+# Secrets & local runtime files (NEVER commit to GitHub!)
+.env
+cookies.txt
+*.db
+*.db-wal
+*.db-shm
+downloads/
+__pycache__/
+*.pyc
+.pytest_cache/

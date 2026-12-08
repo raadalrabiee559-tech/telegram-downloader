@@ -1,0 +1,10 @@
+.git
+.env
+cookies.txt
+downloads
+*.db
+*.db-wal
+*.db-shm
+__pycache__
+tests
+README.md

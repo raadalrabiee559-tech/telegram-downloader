@@ -37,6 +37,72 @@ if "yt_dlp" not in sys.modules:
 import bot  # noqa: E402
 
 
+class TestArabicSubtitlePipeline(unittest.TestCase):
+    def test_srt_timestamp_formatting(self):
+        self.assertEqual(bot.format_srt_timestamp(0), "00:00:00,000")
+        self.assertEqual(bot.format_srt_timestamp(65.234), "00:01:05,234")
+        self.assertEqual(bot.format_srt_timestamp(3600.5), "01:00:00,500")
+
+    def test_write_arabic_srt_translates_english_locally(self):
+        info = types.SimpleNamespace(language="en")
+        segments = [types.SimpleNamespace(start=0.25, end=1.75, text=" Hello there. ")]
+        model = mock.Mock()
+        model.transcribe.return_value = (segments, info)
+        with tempfile.TemporaryDirectory(prefix="tg_srt_test_") as tmpdir:
+            path = os.path.join(tmpdir, "captions.srt")
+            with mock.patch.object(bot, "translate_to_arabic", return_value="مرحباً بك.") as translate:
+                count = bot.write_arabic_srt("input.mp4", path, model=model)
+            self.assertEqual(count, 1)
+            translate.assert_called_once_with("Hello there.")
+            with open(path, encoding="utf-8") as fh:
+                self.assertEqual(fh.read(), "1\n00:00:00,250 --> 00:00:01,750\nمرحباً بك.\n\n")
+
+    def test_arabic_speech_is_kept_without_translation(self):
+        model = mock.Mock()
+        model.transcribe.return_value = (
+            [types.SimpleNamespace(start=0, end=1, text="مرحبا")],
+            types.SimpleNamespace(language="ar"),
+        )
+        with tempfile.TemporaryDirectory(prefix="tg_srt_ar_test_") as tmpdir:
+            path = os.path.join(tmpdir, "captions.srt")
+            with mock.patch.object(bot, "translate_to_arabic") as translate:
+                bot.write_arabic_srt("input.mp4", path, model=model)
+            translate.assert_not_called()
+            with open(path, encoding="utf-8") as fh:
+                self.assertIn("مرحبا", fh.read())
+
+    def test_unsupported_language_fails_clearly(self):
+        model = mock.Mock()
+        model.transcribe.return_value = ([], types.SimpleNamespace(language="fr"))
+        with tempfile.TemporaryDirectory(prefix="tg_srt_lang_test_") as tmpdir:
+            with self.assertRaisesRegex(bot.SubtitleProcessingError, "الإنجليزي إلى العربية"):
+                bot.write_arabic_srt("input.mp4", os.path.join(tmpdir, "captions.srt"), model=model)
+
+    def test_translation_failure_is_reported(self):
+        with mock.patch.dict(sys.modules, {"argostranslate": None, "argostranslate.translate": None}):
+            with self.assertRaises(bot.SubtitleProcessingError):
+                bot.translate_to_arabic("hello")
+
+    def test_burn_subtitles_invokes_ffmpeg_and_verifies_output(self):
+        with tempfile.TemporaryDirectory(prefix="tg_burn_test_") as tmpdir:
+            output = os.path.join(tmpdir, "burned.mp4")
+            def fake_run(command, **kwargs):
+                with open(command[-1], "wb") as fh:
+                    fh.write(b"video")
+                return types.SimpleNamespace(returncode=0, stderr="")
+            with mock.patch.object(bot.subprocess, "run", side_effect=fake_run) as run:
+                self.assertEqual(bot.burn_arabic_subtitles("input.mp4", "captions.srt", output), output)
+            command = run.call_args.args[0]
+            self.assertIn("subtitles=filename=", command[command.index("-vf") + 1])
+            self.assertIn("FontName=Noto Naskh Arabic", command[command.index("-vf") + 1])
+
+    def test_arabic_subtitle_callback_is_enabled_and_uses_720p(self):
+        self.assertTrue(bot.is_valid_download_choice("720ar", subtitles_enabled=True))
+        self.assertFalse(bot.is_valid_download_choice("720ar", subtitles_enabled=False))
+        self.assertTrue(bot.is_valid_download_choice("720", subtitles_enabled=False))
+        self.assertIn("height<=720", bot.build_download_opts("https://example.com/video", "720ar", "pref")["format"])
+
+
 class TestSSRFAndURLValidation(unittest.TestCase):
     def test_blocks_private_loopback_metadata_and_non_http(self):
         blocked = [

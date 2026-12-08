@@ -62,6 +62,17 @@ MAX_CHUNK_BYTES = 45 * 1024 * 1024
 USER_COOLDOWN_SEC = float(os.environ.get("USER_COOLDOWN_SEC", "2.5"))
 MAX_URLS_PER_MSG = 5
 INFO_TIMEOUT_SEC = 25
+ARABIC_SUBTITLES_ENABLED = os.environ.get("ARABIC_SUBTITLES_ENABLED", "true").lower() in ("1", "true", "yes", "on")
+WHISPER_MODEL_PATH = os.environ.get("WHISPER_MODEL_PATH", "/opt/models/faster-whisper-base")
+SUBTITLE_MAX_DURATION_SEC = max(60, int(os.environ.get("SUBTITLE_MAX_DURATION_SEC", "1800")))
+SUBTITLE_SEMAPHORE = threading.Semaphore(1)
+WHISPER_MODEL = None
+WHISPER_MODEL_LOCK = threading.Lock()
+DOWNLOAD_CHOICES = frozenset(("1080", "720", "480", "720ar", "mp3"))
+
+
+def is_valid_download_choice(choice: str, subtitles_enabled: bool = ARABIC_SUBTITLES_ENABLED) -> bool:
+    return choice in DOWNLOAD_CHOICES and (choice != "720ar" or subtitles_enabled)
 
 os.makedirs(DOWNLOAD_DIR, exist_ok=True)
 
@@ -430,7 +441,7 @@ def build_download_opts(url: str, choice: str, file_prefix: str) -> dict:
                 "merge_output_format": "mp4",
             }
         )
-    elif choice == "720":
+    elif choice in ("720", "720ar"):
         opts.update(
             {
                 "format": (
@@ -491,6 +502,127 @@ def probe_media_meta(file_path: str) -> tuple[int | None, int | None, int | None
         return w, h, dur
     except Exception:
         return None, None, None
+
+
+class SubtitleProcessingError(RuntimeError):
+    """A recoverable, user-facing subtitle processing problem."""
+
+
+def format_srt_timestamp(seconds: float) -> str:
+    milliseconds = max(0, int(round(float(seconds) * 1000)))
+    hours, remainder = divmod(milliseconds, 3_600_000)
+    minutes, remainder = divmod(remainder, 60_000)
+    whole_seconds, millis = divmod(remainder, 1000)
+    return f"{hours:02d}:{minutes:02d}:{whole_seconds:02d},{millis:03d}"
+
+
+def get_whisper_model():
+    """Load the packaged local model once; never download a model at runtime."""
+    global WHISPER_MODEL
+    if WHISPER_MODEL is None:
+        with WHISPER_MODEL_LOCK:
+            if WHISPER_MODEL is None:
+                if not os.path.isdir(WHISPER_MODEL_PATH):
+                    raise SubtitleProcessingError("نموذج التفريغ المحلي غير مثبت على الخادم.")
+                try:
+                    from faster_whisper import WhisperModel
+                    WHISPER_MODEL = WhisperModel(
+                        WHISPER_MODEL_PATH,
+                        device="cpu",
+                        compute_type="int8",
+                        cpu_threads=max(1, int(os.environ.get("WHISPER_CPU_THREADS", "4"))),
+                        num_workers=1,
+                    )
+                except Exception as exc:
+                    raise SubtitleProcessingError("تعذر تحميل نموذج التفريغ المحلي.") from exc
+    return WHISPER_MODEL
+
+
+def translate_to_arabic(text: str) -> str:
+    try:
+        from argostranslate.translate import translate
+        translated = translate(text, "en", "ar").strip()
+    except Exception as exc:
+        raise SubtitleProcessingError("تعذرت الترجمة المحلية من الإنجليزية إلى العربية.") from exc
+    if not translated:
+        raise SubtitleProcessingError("لم تُنتج الترجمة المحلية نصاً صالحاً.")
+    return translated
+
+
+def write_arabic_srt(video_path: str, srt_path: str, model=None) -> int:
+    """Transcribe locally and write Arabic (or already-Arabic) captions as SRT."""
+    model = model or get_whisper_model()
+    try:
+        segments, info = model.transcribe(video_path, beam_size=5, vad_filter=True)
+        language = (getattr(info, "language", "") or "").lower()
+        if language not in ("en", "ar"):
+            raise SubtitleProcessingError(
+                "الترجمة المحلية تدعم الصوت الإنجليزي إلى العربية، كما تُبقي الكلام العربي بالعربية فقط حالياً."
+            )
+        rows = []
+        for segment in segments:
+            source_text = str(getattr(segment, "text", "") or "").strip()
+            if not source_text:
+                continue
+            caption = source_text if language == "ar" else translate_to_arabic(source_text)
+            rows.append((float(segment.start), float(segment.end), caption.replace("\r", " ").replace("\n", " ")))
+    except SubtitleProcessingError:
+        raise
+    except Exception as exc:
+        raise SubtitleProcessingError("تعذر تفريغ الكلام من الفيديو محلياً.") from exc
+
+    if not rows:
+        raise SubtitleProcessingError("لم يُعثر على كلام واضح لإظهاره كترجمة.")
+    try:
+        with open(srt_path, "w", encoding="utf-8", newline="\n") as srt:
+            for index, (start, end, caption) in enumerate(rows, 1):
+                srt.write(f"{index}\n{format_srt_timestamp(start)} --> {format_srt_timestamp(end)}\n{caption}\n\n")
+    except OSError as exc:
+        raise SubtitleProcessingError("تعذر حفظ ملف الترجمة المؤقت.") from exc
+    return len(rows)
+
+
+def _escape_ffmpeg_filter_path(path: str) -> str:
+    return (path.replace("\\", "\\\\").replace(":", "\\:")
+            .replace("'", "\\'").replace(",", "\\,").replace("[", "\\[").replace("]", "\\]"))
+
+
+def burn_arabic_subtitles(video_path: str, srt_path: str, output_path: str) -> str:
+    """Burn SRT subtitles with an Arabic-capable font and return the rendered MP4."""
+    srt = _escape_ffmpeg_filter_path(os.path.abspath(srt_path))
+    font_dir = _escape_ffmpeg_filter_path("/usr/share/fonts/truetype/noto")
+    subtitle_filter = (
+        f"subtitles=filename='{srt}':fontsdir='{font_dir}':"
+        "force_style='FontName=Noto Naskh Arabic,FontSize=24,Outline=1,MarginV=35'"
+    )
+    command = [
+        "ffmpeg", "-y", "-v", "error", "-i", video_path,
+        "-vf", subtitle_filter, "-map", "0:v:0", "-map", "0:a?",
+        "-c:v", "libx264", "-preset", "veryfast", "-crf", "23",
+        "-c:a", "aac", "-b:a", "192k", "-movflags", "+faststart", output_path,
+    ]
+    try:
+        result = subprocess.run(command, capture_output=True, text=True, timeout=max(300, SUBTITLE_MAX_DURATION_SEC * 2))
+    except Exception as exc:
+        raise SubtitleProcessingError("تعذر تشغيل ffmpeg لحرق الترجمة داخل الفيديو.") from exc
+    if result.returncode != 0 or not os.path.isfile(output_path) or os.path.getsize(output_path) == 0:
+        log.warning("Subtitle burn failed: %s", (result.stderr or "")[-600:])
+        raise SubtitleProcessingError("فشل حرق الترجمة داخل الفيديو؛ جرّب مقطعاً أقصر أو جودة أقل.")
+    return output_path
+
+
+def prepare_arabic_subtitle_video(video_path: str, file_prefix: str, duration: float) -> str:
+    if not ARABIC_SUBTITLES_ENABLED:
+        raise SubtitleProcessingError("ميزة الترجمة العربية معطّلة في إعدادات البوت.")
+    if duration and float(duration) > SUBTITLE_MAX_DURATION_SEC:
+        raise SubtitleProcessingError(
+            f"مدة الفيديو تتجاوز حد المعالجة المحلية ({SUBTITLE_MAX_DURATION_SEC // 60} دقيقة)."
+        )
+    with SUBTITLE_SEMAPHORE:
+        srt_path = os.path.join(DOWNLOAD_DIR, f"{file_prefix}.ar.srt")
+        output_path = os.path.join(DOWNLOAD_DIR, f"{file_prefix}_ar.mp4")
+        write_arabic_srt(video_path, srt_path)
+        return burn_arabic_subtitles(video_path, srt_path, output_path)
 
 
 def format_count(count) -> str:
@@ -818,6 +950,8 @@ def create_bot(token: str) -> telebot.TeleBot:
                     types.InlineKeyboardButton("⚡ 720p (موصى به)", callback_data=f"dl:720:{req_id}"),
                     types.InlineKeyboardButton("📱 480p (خفيف)", callback_data=f"dl:480:{req_id}"),
                 )
+                if ARABIC_SUBTITLES_ENABLED:
+                    markup.add(types.InlineKeyboardButton("📝 فيديو 720p مع ترجمة عربية", callback_data=f"dl:720ar:{req_id}"))
                 markup.add(types.InlineKeyboardButton("🎧 صوت نقي MP3", callback_data=f"dl:mp3:{req_id}"))
                 markup.add(types.InlineKeyboardButton("❌ إغلاق", callback_data=f"dl:close:{req_id}"))
 
@@ -859,7 +993,7 @@ def create_bot(token: str) -> telebot.TeleBot:
             safe_delete(chat_id, call.message.message_id)
             return
 
-        if choice not in ("1080", "720", "480", "mp3"):
+        if not is_valid_download_choice(choice):
             bot.answer_callback_query(call.id, "⚠️ خيار غير صالح.", show_alert=True)
             return
 
@@ -888,7 +1022,8 @@ def create_bot(token: str) -> telebot.TeleBot:
                 log.warning("Cached file_id send failed, falling back to fresh download: %s", exc)
 
         bot.answer_callback_query(call.id, "🚀 جاري التحميل والمعالجة...")
-        status_msg = bot.send_message(chat_id, f"⚡ جاري سحب ومعالجة: {title[:55]}...")
+        status_text = "📝 جاري تنزيل الفيديو ثم تفريغ الكلام وترجمته وحرق الترجمة محلياً..." if choice == "720ar" else f"⚡ جاري سحب ومعالجة: {title[:55]}..."
+        status_msg = bot.send_message(chat_id, status_text)
         file_prefix = f"{chat_id}_{req_id}_{int(time.time())}"
 
         with download_sem:
@@ -907,6 +1042,9 @@ def create_bot(token: str) -> telebot.TeleBot:
 
                 # Prefer the largest merged final file if multiple outputs exist
                 downloaded_file = max(matching, key=os.path.getsize)
+                if choice == "720ar":
+                    safe_edit("🧠 جارٍ تفريغ الكلام محلياً ثم ترجمته وحرق الترجمة العربية داخل الفيديو...", chat_id, status_msg.message_id)
+                    downloaded_file = prepare_arabic_subtitle_video(downloaded_file, file_prefix, duration)
                 send_media_smart(
                     chat_id=chat_id,
                     file_path=downloaded_file,
@@ -920,7 +1058,8 @@ def create_bot(token: str) -> telebot.TeleBot:
                 )
             except Exception as exc:
                 log.warning("Download failed (%s, choice=%s): %s", url, choice, exc)
-                safe_edit(classify_yt_error(exc), chat_id, status_msg.message_id)
+                message = str(exc) if isinstance(exc, SubtitleProcessingError) else classify_yt_error(exc)
+                safe_edit(f"⚠️ {message}" if isinstance(exc, SubtitleProcessingError) else message, chat_id, status_msg.message_id)
             finally:
                 cleanup_prefix_files(file_prefix)
 
